@@ -28,6 +28,9 @@ class YamlProcessor {
      * @property value Translated string value
      * @property language Language code (e.g., "en", "es")
      */
+    /** Entries per generated function, well below the JVM's 64 KB method size. */
+    private val TRANSLATIONS_CHUNK = 300
+
     data class TranslationEntry(
         val key: String,
         val value: String,
@@ -241,17 +244,38 @@ $constants
         } else {
             "Translations"
         }
-        val languages = translations.languages.sorted().joinToString(",\n") { language ->
-            val entries = translations.entries
+        // Each language is filled by small functions of at most [TRANSLATIONS_CHUNK] entries: one big map literal would be
+        // built in a single static initializer, which passes the JVM's 64 KB method limit with a few thousand texts
+        // ("Method too large" on Android and the JVM).
+        val languages = translations.languages.sorted()
+        val builders = languages.mapIndexed { index, language ->
+            val chunks = translations.entries
                 .filter { it.language == language }
                 .sortedBy { it.key }
-                .joinToString(",\n") { entry ->
-                    "            \"${escapeKotlin(entry.key)}\" to \"${escapeKotlin(entry.value)}\""
+                .chunked(TRANSLATIONS_CHUNK)
+            val size = chunks.sumOf { it.size }
+            val calls = chunks.indices.joinToString("\n") { part -> "        language${index}Part$part(this)" }
+            val parts = chunks.withIndex().joinToString("\n\n") { (part, chunk) ->
+                val lines = chunk.joinToString("\n") { entry ->
+                    "        map[\"${escapeKotlin(entry.key)}\"] = \"${escapeKotlin(entry.value)}\""
                 }
-            "        \"${escapeKotlin(language)}\" to mapOf(\n$entries\n        )"
+                "    private fun language${index}Part$part(map: MutableMap<String, String>) {\n$lines\n    }"
+            }
+            buildString {
+                append("    /** \"${escapeKotlin(language)}\" */\n")
+                append("    private fun language$index(): Map<String, String> = LinkedHashMap<String, String>(${size * 2}).apply {\n")
+                if (calls.isNotEmpty()) append("$calls\n")
+                append("    }")
+                if (parts.isNotEmpty()) append("\n\n$parts")
+            }
+        }
+        val map = languages.withIndex().joinToString(",\n") { (index, language) ->
+            "            \"${escapeKotlin(language)}\" to language$index()"
         }
 
-        return """
+        return buildString {
+            append(
+                """
 package dev.rlce.kloca.generated
 
 import dev.rlce.kloca.runtime.KlocaTranslationResources
@@ -259,11 +283,16 @@ import dev.rlce.kloca.runtime.KlocaTranslationResources
 /** Generated translations for web/Wasm. Do not modify this file manually. */
 object $className : KlocaTranslationResources {
     override val defaultLanguage: String = "${escapeKotlin(defaultLanguage)}"
-    override val translations: Map<String, Map<String, String>> = mapOf(
-$languages
-    )
-}
-        """.trimIndent()
+    override val translations: Map<String, Map<String, String>> by lazy {
+        mapOf(
+$map
+        )
+    }
+""".trimStart(),
+            )
+            builders.forEach { append("\n").append(it).append("\n") }
+            append("}\n")
+        }
     }
 
     private fun escapeKotlin(value: String): String = value
